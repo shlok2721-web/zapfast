@@ -1,0 +1,133 @@
+name: RK Linux Ryzen Optimized Build
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run the test suite before building (much slower)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older long build.
+concurrency:
+  group: ryzen-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Ryzen 5 5600H (znver3) Native Build
+    runs-on: ubuntu-24.04
+    # Hard maximum for a GitHub-hosted job.
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build inside Arch Linux
+        shell: bash
+        env:
+          RUN_TESTS: ${{ inputs.run_tests || false }}
+        run: |
+          # A script file, so that no command in the container can consume it from stdin.
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          set -euo pipefail
+
+          # base-devel and the libraries ZapFast needs; nasm enables OpenH264 assembly.
+          pacman -Syu --noconfirm --needed \
+            base-devel git perl rust clang lld llvm cmake nasm pkgconf \
+            alsa-lib libglvnd libpipewire libx11 libxcb libxcursor libxi \
+            libxkbcommon libxkbcommon-x11 libxrandr wayland
+
+          rustc -vV
+          cargo -V
+          clang --version
+
+          TARGET=x86_64-unknown-linux-gnu
+
+          if [[ "$RUN_TESTS" == "true" ]]; then
+            # Portable flags: this checks the source, not the optimized binary.
+            pacman -S --noconfirm --needed ttf-liberation noto-fonts-emoji
+            CARGO_TARGET_DIR=/tmp/test-target cargo test --locked --all-targets --features demo
+            rm -rf /tmp/test-target
+          fi
+
+          # Native C/C++ (SQLCipher, OpenSSL, OpenH264, Opus, WebP, ...)
+          export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
+          export CFLAGS="-O3 -march=znver3 -mtune=znver3 -ffunction-sections -fdata-sections -g0"
+          export CXXFLAGS="$CFLAGS"
+          # Lets older bundled CMake projects configure with CMake 4.
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+          # Rust. lld folds identical code and drops unused sections.
+          export RUSTFLAGS="-C target-cpu=znver3 -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2,--icf=safe,--gc-sections,--as-needed"
+
+          # Release profile. Cargo.toml already sets panic=abort, which is kept.
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+          export CARGO_PROFILE_RELEASE_LTO=fat
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          export CARGO_PROFILE_RELEASE_DEBUG=0
+          export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false
+          export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=false
+          export CARGO_PROFILE_RELEASE_INCREMENTAL=false
+          export CARGO_INCREMENTAL=0
+
+          # --target keeps znver3 flags off build scripts and proc macros, which run
+          # on the GitHub runner and could crash there with an illegal instruction.
+          cargo build --locked --release --target "$TARGET" --bin zapfast
+
+          install -Dm755 "target/$TARGET/release/zapfast" dist/zapfast
+
+          echo "--- Verification ---"
+          file dist/zapfast
+
+          if readelf -S dist/zapfast | grep -Eq '\.debug_|\.symtab'; then
+            echo "ERROR: debug information or symbol table still present" >&2
+            exit 1
+          fi
+
+          echo "Linked shared libraries:"
+          readelf -d dist/zapfast | grep NEEDED || true
+          ldd dist/zapfast | tee /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then
+            echo "ERROR: unresolved shared library" >&2
+            exit 1
+          fi
+
+          # Start the binary only if this runner can execute Zen 3 code.
+          if grep -qw sse4a /proc/cpuinfo && grep -qw vaes /proc/cpuinfo; then
+            dist/zapfast --help > /dev/null
+            echo "Smoke test passed."
+          else
+            echo "::warning::Runner CPU is not Zen 3 compatible; smoke test skipped."
+          fi
+
+          ls -lh dist/zapfast
+          sha256sum dist/zapfast
+          EOF
+
+          docker run --rm \
+            -e RUN_TESTS \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$RUNNER_TEMP/build.sh:/build.sh:ro" \
+            -w /workspace \
+            archlinux:base \
+            bash /build.sh
+
+      - name: Upload executable (unzipped)
+        uses: actions/upload-artifact@v7
+        with:
+          # With archive: false the artifact takes the file's name: "zapfast".
+          path: dist/zapfast
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
